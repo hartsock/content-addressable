@@ -17,6 +17,13 @@ name is `content_addressable` (underscore).
 
 ## [Unreleased]
 
+## [0.1.4] — 2026-12-31 — Directory trees: file modes and symlinks
+
+Directory trees can now hold what a git tree holds: an executable bit and
+symlinks. Nothing in the frozen `0.1.x` surface changes, and every existing
+tree root keeps its id. The `dir_tree` breaking note below applies only to the
+experimental, non-frozen feature.
+
 ### Added
 
 - `dir_tree` file modes and symlinks ([#110]), git's model of a tree.
@@ -371,6 +378,7 @@ release outside `0.1.x`.
 - Non-integer floats are outside the canonical vector set (DAG-CBOR float rules
   are handled per-language, not in the shared cross-language gate).
 
+[0.1.4]: https://github.com/hartsock/content-addressable/releases/tag/v0.1.4
 [0.1.3]: https://github.com/hartsock/content-addressable/releases/tag/v0.1.3
 [0.1.2]: https://github.com/hartsock/content-addressable/releases/tag/v0.1.2
 [0.1.1]: https://github.com/hartsock/content-addressable/releases/tag/v0.1.1
