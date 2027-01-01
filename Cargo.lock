@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "content-addressable"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "ipld-core",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "content-addressable-py"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "content-addressable",
  "ipld-core",
