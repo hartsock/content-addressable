@@ -192,7 +192,7 @@ jobs:
             target: aarch64
             args: --release --out dist --manifest-path content-addressable-py/Cargo.toml
             manylinux: auto
-          - runner: macos-14
+          - runner: macos-15
             target: universal2-apple-darwin
             args: --release --out dist --manifest-path content-addressable-py/Cargo.toml --target universal2-apple-darwin
             manylinux: ""
@@ -275,9 +275,9 @@ jobs:
           - { runner: ubuntu-latest, artifact: wheels-ubuntu-latest-x86_64, python: "3.12" }
           - { runner: ubuntu-latest, artifact: wheels-ubuntu-latest-x86_64, python: "3.13" }
           - { runner: ubuntu-24.04-arm, artifact: wheels-ubuntu-latest-aarch64, python: "3.12" }
-          - { runner: macos-14, artifact: wheels-macos-14-universal2-apple-darwin, python: "3.9" }
-          - { runner: macos-14, artifact: wheels-macos-14-universal2-apple-darwin, python: "3.12" }
-          - { runner: macos-14, artifact: wheels-macos-14-universal2-apple-darwin, python: "3.13" }
+          - { runner: macos-15, artifact: wheels-macos-15-universal2-apple-darwin, python: "3.9" }
+          - { runner: macos-15, artifact: wheels-macos-15-universal2-apple-darwin, python: "3.12" }
+          - { runner: macos-15, artifact: wheels-macos-15-universal2-apple-darwin, python: "3.13" }
           - { runner: windows-latest, artifact: wheels-windows-latest-x64, python: "3.9" }
           - { runner: windows-latest, artifact: wheels-windows-latest-x64, python: "3.12" }
           - { runner: windows-latest, artifact: wheels-windows-latest-x64, python: "3.13" }
