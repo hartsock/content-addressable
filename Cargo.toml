@@ -66,7 +66,7 @@ unstable-migration = []
 # on the node-store seam, hence `unstable-store`. Default-OFF and NON-FROZEN:
 # its bytes are not in tests/vectors.json until conformance vectors land (#33).
 # CI and the pre-push hook exercise it via `--all-features`.
-dir-tree = ["unstable-store"]
+dir-tree = ["unstable-store", "dep:serde_bytes"]
 # `multi-digest` lets a `dir_tree` file link COMPUTE the SHA-256 / MD5 digests it
 # carries in `also` (`DigestAlg`, `file_link`, `snapshot_with`; issue #107), so
 # `Proof::verify_file` can check them. Default-OFF: carrying and validating
@@ -94,6 +94,9 @@ thiserror = "2"
 # Optional, behind `multi-digest`: the SHA-256 / MD5 verifiers for `dir_tree`
 # `also` digests (issue #107). 0.10.x declares no rust-version and builds on the
 # 1.85 MSRV; `cargo +1.85 test --all-features` is the guard.
+# Optional, behind `dir-tree`: encodes a symlink target as a dag-cbor byte
+# string (issue #110). Already in the closure through `cid`, so it adds nothing.
+serde_bytes = { version = "0.11", optional = true }
 sha2 = { version = "0.10", optional = true }
 md-5 = { version = "0.10", optional = true }
 

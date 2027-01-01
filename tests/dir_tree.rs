@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use content_addressable::store::MemoryStore;
-#[cfg(feature = "multi-digest")]
 use content_addressable::store::NodeStoreExt;
-use content_addressable::structures::dir_tree::{resolve, snapshot, DirTreeError, Link};
+use content_addressable::structures::dir_tree::{resolve, snapshot, DirNode, DirTreeError, Link};
 #[cfg(feature = "multi-digest")]
 use content_addressable::structures::dir_tree::{snapshot_with, DigestAlg};
 use content_addressable::ContentAddressable;
@@ -107,22 +106,106 @@ fn a_single_file_root_carries_and_verifies_extra_digests() {
     );
 }
 
+/// The entries of the directory a snapshot's root link names.
+fn root_entries(s: &MemoryStore, root: &Link) -> BTreeMap<String, Link> {
+    let Link::Dir { id } = root else {
+        panic!("not a directory root: {root:?}")
+    };
+    s.get_node::<DirNode>(id).unwrap().entries().clone()
+}
+
+/// #110: a symlink is recorded as its target text and never read through.
 #[cfg(unix)]
 #[test]
-fn symlinks_and_fifos_are_refused() {
-    let d = Scratch::new();
-    write(&d.0, "real.txt", b"r");
-    std::os::unix::fs::symlink(d.0.join("real.txt"), d.0.join("link")).unwrap();
-    let mut s = MemoryStore::new();
-    assert!(matches!(
-        snapshot(&mut s, &d.0),
-        Err(DirTreeError::Symlink { .. })
-    ));
-    assert!(matches!(
-        snapshot(&mut s, &d.0.join("link")),
-        Err(DirTreeError::Symlink { .. })
-    ));
+fn symlinks_are_recorded_and_never_followed() {
+    use std::os::unix::fs::symlink;
+    let (d, outside) = (Scratch::new(), Scratch::new());
+    write(&outside.0, "secret.txt", b"one");
+    symlink(outside.0.join("secret.txt"), d.0.join("out")).unwrap();
+    symlink(&outside.0, d.0.join("outdir")).unwrap();
+    symlink("no/such/file", d.0.join("dangling")).unwrap();
 
+    let mut s = MemoryStore::new();
+    let root = snapshot(&mut s, &d.0).unwrap();
+    let entries = root_entries(&s, &root);
+    let target = |name: &str| match &entries[name] {
+        Link::Symlink { target } => target.clone(),
+        other => panic!("{name} is not a symlink: {other:?}"),
+    };
+    assert_eq!(target("dangling"), b"no/such/file");
+    assert_eq!(
+        target("out"),
+        outside.0.join("secret.txt").to_str().unwrap().as_bytes()
+    );
+    assert_eq!(target("outdir"), outside.0.to_str().unwrap().as_bytes());
+
+    // What a link points at is not part of the tree: changing it changes
+    // nothing, and no path resolves through the link.
+    write(&outside.0, "secret.txt", b"two");
+    assert_eq!(root, snapshot(&mut s, &d.0).unwrap());
+    let id = root.content_id().unwrap();
+    for path in ["out", "outdir/secret.txt"] {
+        assert!(matches!(
+            resolve(&s, &id, path),
+            Err(DirTreeError::Symlink { .. })
+        ));
+    }
+
+    // A link is a root too.
+    assert_eq!(
+        snapshot(&mut s, &d.0.join("dangling")).unwrap(),
+        Link::Symlink {
+            target: b"no/such/file".to_vec()
+        }
+    );
+}
+
+/// #110: a non-UTF-8 target is kept byte for byte.
+#[cfg(unix)]
+#[test]
+fn a_symlink_target_need_not_be_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let d = Scratch::new();
+    std::os::unix::fs::symlink(OsStr::from_bytes(b"caf\xe9"), d.0.join("l")).unwrap();
+    let mut s = MemoryStore::new();
+    let root = snapshot(&mut s, &d.0).unwrap();
+    assert_eq!(
+        root_entries(&s, &root)["l"],
+        Link::Symlink {
+            target: b"caf\xe9".to_vec()
+        }
+    );
+}
+
+/// #110: the owner's execute bit is recorded, and it is part of the id.
+#[cfg(unix)]
+#[test]
+fn the_executable_bit_is_recorded() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Scratch::new();
+    write(&d.0, "plain", b"#!/bin/sh\n");
+    write(&d.0, "run", b"#!/bin/sh\n");
+    let chmod = |mode| fs::set_permissions(d.0.join("run"), fs::Permissions::from_mode(mode));
+    chmod(0o755).unwrap();
+    let mut s = MemoryStore::new();
+    let root = snapshot(&mut s, &d.0).unwrap();
+    let entries = root_entries(&s, &root);
+    assert!(matches!(entries["run"], Link::File { exec: true, .. }));
+    assert!(matches!(entries["plain"], Link::File { exec: false, .. }));
+    // Same bytes, so only the bit tells them apart.
+    assert_ne!(entries["run"], entries["plain"]);
+
+    chmod(0o644).unwrap();
+    let plain = snapshot(&mut s, &d.0).unwrap();
+    assert_ne!(root, plain);
+    assert_eq!(root_entries(&s, &plain)["run"], entries["plain"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn fifos_are_refused() {
+    let mut s = MemoryStore::new();
     let f = Scratch::new();
     let fifo = f.0.join("pipe");
     let ok = std::process::Command::new("mkfifo")
@@ -270,6 +353,7 @@ fn a_file_root_checks_each_extra_digest_on_its_own() {
             id: content_addressable::RawContentId::from_content(b"abc"),
             size: 3,
             also: also.into_iter().collect(),
+            exec: false,
         };
         let mut s = MemoryStore::new();
         let root = s.put_node(&link).unwrap();

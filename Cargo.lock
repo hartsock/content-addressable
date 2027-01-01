@@ -132,6 +132,7 @@ dependencies = [
  "md-5",
  "proptest",
  "serde",
+ "serde_bytes",
  "serde_ipld_dagcbor",
  "serde_json",
  "sha2",
