@@ -4,9 +4,10 @@
 //!
 //! # Shape
 //!
-//! A [`DirNode`] maps entry names to [`Link`]s. A link is either a file
-//! (`RawContentId` of its bytes plus its size) or a subdirectory (the
-//! [`ContentId`] of its own node). The map is a [`BTreeMap`], so entry order is
+//! A [`DirNode`] maps entry names to [`Link`]s. A link is a file
+//! (`RawContentId` of its bytes, its size and its executable bit), a
+//! subdirectory (the [`ContentId`] of its own node) or a symlink (its target
+//! text). This is git's model of a tree. The map is a [`BTreeMap`], so entry order is
 //! deterministic by construction, and the id is minted through
 //! [`ContentAddressable`] / [`to_canonical_dagcbor`](canonical::to_canonical_dagcbor)
 //! — no encoding of our own. A `MerkleNode` does not fit: its links are a
@@ -24,8 +25,16 @@
 //! This module sits behind the default-**off** `dir-tree` cargo feature. A
 //! node's serialized bytes are not pinned by `tests/vectors.json` and may
 //! change until conformance vectors land (#33). The load-bearing strings are
-//! the `entries` field key, the lowercase variant keys `file` / `dir`, and the
-//! `id` / `size` field keys; renaming any of them changes every id.
+//! the `entries` field key, the lowercase variant keys `file` / `dir` /
+//! `symlink`, and the `id` / `size` / `exec` / `target` field keys; renaming
+//! any of them changes every id.
+//!
+//! # Symlinks are never followed
+//!
+//! A symlink's target is data, stored as raw bytes with no UTF-8 or path
+//! check. [`snapshot`] records the text and never reads through it, and
+//! [`resolve`] stops at a link with [`DirTreeError::Symlink`]. Following one
+//! would let a path leave the tree, and the proof would mean nothing.
 //!
 //! # Multiple digests
 //!
@@ -77,11 +86,11 @@ pub enum DirTreeError {
         /// The repeated name.
         name: String,
     },
-    /// The snapshot met a symlink; symlinks are refused.
-    #[error("symlink refused: {path}")]
+    /// A path reaches a symlink; links are never followed.
+    #[error("symlink not followed: {path}")]
     Symlink {
-        /// Where it was found.
-        path: PathBuf,
+        /// The path up to and including the link (empty for a link root).
+        path: String,
     },
     /// The snapshot met a fifo, socket or device.
     #[error("unsupported file type: {path}")]
@@ -141,7 +150,7 @@ pub enum DirTreeError {
     Content(#[from] ContentError),
 }
 
-/// An entry's target: a file or a subdirectory.
+/// An entry's target: a file, a subdirectory or a symlink.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Link {
@@ -155,12 +164,29 @@ pub enum Link {
         /// is omitted from the wire; an explicit empty array is non-canonical.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         also: BTreeSet<ForeignCid>,
+        /// Whether the file is executable (git's `100755`). `false` is omitted
+        /// from the wire, so a plain file keeps its earlier bytes; an explicit
+        /// `false` is non-canonical.
+        #[serde(default, skip_serializing_if = "is_false")]
+        exec: bool,
     },
     /// A subdirectory: the id of its [`DirNode`].
     Dir {
         /// Id of the subdirectory's node.
         id: ContentId,
     },
+    /// A symbolic link: its target text as raw bytes. Never followed.
+    Symlink {
+        /// The link's text, exactly as stored. It is data, not a name.
+        #[serde(with = "serde_bytes")]
+        target: Vec<u8>,
+    },
+}
+
+// serde's `skip_serializing_if` passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One directory: entry name → [`Link`], ordered by name.
@@ -289,11 +315,13 @@ fn plain_link(bytes: &[u8]) -> Link {
         id: RawContentId::from_content(bytes),
         size: bytes.len() as u64,
         also: BTreeSet::new(),
+        exec: false,
     }
 }
 
 /// The file link for `bytes`: BLAKE3 identity and size, plus each digest in
-/// `also`. An empty `also` is the plain link.
+/// `also`. An empty `also` is the plain link. `exec` is `false`; set it on the
+/// returned link for an executable file.
 #[cfg(feature = "multi-digest")]
 #[must_use]
 pub fn file_link(bytes: &[u8], also: &[DigestAlg]) -> Link {
@@ -304,6 +332,7 @@ pub fn file_link(bytes: &[u8], also: &[DigestAlg]) -> Link {
         id,
         size,
         also: also.iter().map(|a| a.foreign_cid(bytes)).collect(),
+        exec: false,
     }
 }
 
@@ -311,9 +340,12 @@ pub fn file_link(bytes: &[u8], also: &[DigestAlg]) -> Link {
 /// [`Link`]. Cite it by `link.content_id()`, which is also stored, so
 /// [`resolve`] can fetch it.
 ///
-/// A regular file is a [`Link::File`]; a directory is a [`Link::Dir`] naming
-/// its [`DirNode`]. Symlinks are refused, as are fifos, sockets and devices;
-/// empty directories are fine. File bytes are hashed, not stored.
+/// A regular file is a [`Link::File`], with `exec` set from the owner's
+/// execute bit on Unix. A directory is a [`Link::Dir`] naming its [`DirNode`].
+/// A symlink is a [`Link::Symlink`] holding its target text; it is never read
+/// through, so a dangling link is fine (Unix only: elsewhere a symlink is an
+/// unsupported file type). Fifos, sockets and devices are refused; empty
+/// directories are fine. File bytes are hashed, not stored.
 ///
 /// # Errors
 ///
@@ -345,26 +377,66 @@ fn snapshot_root<S: NodeStore + ?Sized>(
     path: &Path,
     mk: LinkFn<'_>,
 ) -> Result<Link, DirTreeError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
-    if meta.file_type().is_symlink() {
-        return Err(DirTreeError::Symlink {
-            path: path.to_owned(),
-        });
-    }
-    let link = if meta.is_dir() {
-        Link::Dir {
-            id: snapshot_dir(store, path, mk)?,
-        }
-    } else if meta.is_file() {
-        mk(&fs::read(path).map_err(|e| io_err(path, e))?)
-    } else {
-        return Err(DirTreeError::UnsupportedFileType {
-            path: path.to_owned(),
-        });
-    };
+    let link = link_at(store, path, mk)?;
     validate_link(&link)?;
     store.put_node(&link)?;
     Ok(link)
+}
+
+/// The link for whatever is at `path`. A symlink is recorded, never followed.
+fn link_at<S: NodeStore + ?Sized>(
+    store: &mut S,
+    path: &Path,
+    mk: LinkFn<'_>,
+) -> Result<Link, DirTreeError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
+    let ty = meta.file_type();
+    if ty.is_symlink() {
+        symlink_at(path)
+    } else if ty.is_dir() {
+        Ok(Link::Dir {
+            id: snapshot_dir(store, path, mk)?,
+        })
+    } else if ty.is_file() {
+        let mut link = mk(&fs::read(path).map_err(|e| io_err(path, e))?);
+        if let Link::File { exec, .. } = &mut link {
+            *exec = is_executable(&meta);
+        }
+        Ok(link)
+    } else {
+        Err(DirTreeError::UnsupportedFileType {
+            path: path.to_owned(),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn symlink_at(path: &Path) -> Result<Link, DirTreeError> {
+    use std::os::unix::ffi::OsStringExt;
+    let target = fs::read_link(path).map_err(|e| io_err(path, e))?;
+    Ok(Link::Symlink {
+        target: target.into_os_string().into_vec(),
+    })
+}
+
+// Windows reparse points are out of scope (#110): their text is not bytes.
+#[cfg(not(unix))]
+fn symlink_at(path: &Path) -> Result<Link, DirTreeError> {
+    Err(DirTreeError::UnsupportedFileType {
+        path: path.to_owned(),
+    })
+}
+
+/// Git's rule: the owner's execute bit.
+#[cfg(unix)]
+fn is_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &fs::Metadata) -> bool {
+    false
 }
 
 fn io_err(path: &Path, source: io::Error) -> DirTreeError {
@@ -389,22 +461,7 @@ fn snapshot_dir<S: NodeStore + ?Sized>(
             .map_err(|n| DirTreeError::InvalidName {
                 name: n.to_string_lossy().into_owned(),
             })?;
-        let ty = fs::symlink_metadata(&path)
-            .map_err(|e| io_err(&path, e))?
-            .file_type();
-        let link = if ty.is_symlink() {
-            return Err(DirTreeError::Symlink { path });
-        } else if ty.is_dir() {
-            Link::Dir {
-                id: snapshot_dir(store, &path, mk)?,
-            }
-        } else if ty.is_file() {
-            let bytes = fs::read(&path).map_err(|e| io_err(&path, e))?;
-            mk(&bytes)
-        } else {
-            return Err(DirTreeError::UnsupportedFileType { path });
-        };
-        entries.push((name, link));
+        entries.push((name, link_at(store, &path, mk)?));
     }
     Ok(store.put_node(&DirNode::new(entries)?)?)
 }
@@ -434,7 +491,9 @@ pub struct Proof {
 ///
 /// [`DirTreeError::NotFound`], [`DirTreeError::NotADirectory`] (a path under a
 /// file, root included), [`DirTreeError::NotAFile`] (empty path on a directory
-/// root, or a path ending at a directory), [`DirTreeError::InvalidName`],
+/// root, or a path ending at a directory), [`DirTreeError::Symlink`] (a path
+/// that ends at or passes through a link, root included),
+/// [`DirTreeError::InvalidName`],
 /// [`DirTreeError::InvalidDigest`] (a decoded link breaks the `also` rules), or
 /// a store error.
 pub fn resolve<S: NodeStore + ?Sized>(
@@ -469,6 +528,11 @@ pub fn resolve<S: NodeStore + ?Sized>(
                 path: String::new(),
             })
         }
+        Link::Symlink { .. } => {
+            return Err(DirTreeError::Symlink {
+                path: String::new(),
+            })
+        }
         Link::Dir { id } => id,
     };
     for (i, part) in parts.iter().enumerate() {
@@ -494,6 +558,7 @@ pub fn resolve<S: NodeStore + ?Sized>(
             }
             (Link::File { .. }, false) => return Err(DirTreeError::NotADirectory { path: so_far }),
             (Link::Dir { .. }, true) => return Err(DirTreeError::NotAFile { path: so_far }),
+            (Link::Symlink { .. }, _) => return Err(DirTreeError::Symlink { path: so_far }),
         }
     }
     unreachable!("split always yields at least one component")
@@ -524,6 +589,7 @@ impl Proof {
                     Err(mismatch())
                 }
             }
+            Link::Symlink { .. } => return Err(mismatch()),
             Link::Dir { id } => id,
         };
         if self.path.is_empty() || self.nodes.len() != self.path.len() + 1 {
@@ -605,6 +671,7 @@ mod tests {
             id: RawContentId::from_content(b),
             size: b.len() as u64,
             also: BTreeSet::new(),
+            exec: false,
         }
     }
 
@@ -614,6 +681,7 @@ mod tests {
             id: RawContentId::from_content(b),
             size: b.len() as u64,
             also: also.iter().copied().collect(),
+            exec: false,
         }
     }
 
@@ -843,6 +911,7 @@ mod tests {
             id: RawContentId::from_content(real),
             size: 99,
             also: BTreeSet::new(),
+            exec: false,
         };
         let mut s = MemoryStore::new();
         let root = dir_root(&mut s, &node(&[("f", lie)]));
@@ -989,6 +1058,151 @@ mod tests {
             path: vec![],
             nodes: vec![bytes.clone(), bytes],
             file: file(b"abc"),
+        };
+        assert!(matches!(p.verify(&root), Err(DirTreeError::ProofMismatch)));
+    }
+
+    // ---- file modes and symlinks (#110) ----
+
+    fn symlink(target: &[u8]) -> Link {
+        Link::Symlink {
+            target: target.to_vec(),
+        }
+    }
+
+    fn exec(b: &[u8]) -> Link {
+        let Link::File { id, size, also, .. } = file(b) else {
+            unreachable!()
+        };
+        Link::File {
+            id,
+            size,
+            also,
+            exec: true,
+        }
+    }
+
+    #[test]
+    fn the_executable_bit_changes_the_id_and_round_trips() {
+        // `exec: false` keeping the earlier bytes is pinned by
+        // `empty_also_keeps_the_pre_107_root`.
+        let mut s = MemoryStore::new();
+        let id = s.put_node(&exec(b"run")).unwrap();
+        assert_ne!(id, file(b"run").content_id().unwrap());
+        assert_eq!(s.get_node::<Link>(&id).unwrap(), exec(b"run"));
+    }
+
+    #[test]
+    fn an_explicit_exec_false_is_rejected_as_non_canonical() {
+        #[derive(Serialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Wire {
+            File {
+                id: RawContentId,
+                size: u64,
+                exec: bool,
+            },
+        }
+        impl ContentAddressable for Wire {
+            fn canonical_form(&self) -> Result<Vec<u8>, ContentError> {
+                canonical::to_canonical_dagcbor(self)
+            }
+        }
+        let mut s = MemoryStore::new();
+        let root = store_id(
+            &mut s,
+            &Wire::File {
+                id: RawContentId::from_content(b"x"),
+                size: 1,
+                exec: false,
+            },
+        );
+        let r = resolve(&s, &root, "");
+        assert!(
+            matches!(
+                r,
+                Err(DirTreeError::Store(
+                    StoreError::RepresentationMismatch { .. }
+                ))
+            ),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_symlink_target_is_a_byte_string_with_no_utf8_or_path_check() {
+        // Not UTF-8, absolute, with `..` and a NUL: it is data, not a name.
+        let target = b"/\xff/../a\0b";
+        let link = symlink(target);
+        let bytes = link.canonical_form().unwrap();
+        // dag-cbor major type 2 (a byte string) and its length, then the bytes.
+        let mut wire = vec![0x40 + target.len() as u8];
+        wire.extend_from_slice(target);
+        assert!(bytes.ends_with(&wire), "{bytes:02x?}");
+        let mut s = MemoryStore::new();
+        let dir = s.put_node(&node(&[("l", link.clone())])).unwrap();
+        let back: DirNode = s.get_node(&dir).unwrap();
+        assert_eq!(back.entries()["l"], link);
+        // The target is part of the id.
+        assert_ne!(
+            node(&[("l", symlink(b"a"))]).content_id().unwrap(),
+            node(&[("l", symlink(b"b"))]).content_id().unwrap()
+        );
+    }
+
+    #[test]
+    fn resolve_never_follows_a_symlink() {
+        // `l` points at the real directory `d`, which holds `f`.
+        let mut s = MemoryStore::new();
+        let d = s.put_node(&node(&[("f", file(b"x"))])).unwrap();
+        let root = dir_root(
+            &mut s,
+            &node(&[("d", Link::Dir { id: d }), ("l", symlink(b"d"))]),
+        );
+        resolve(&s, &root, "d/f").unwrap();
+        for (path, at) in [("l/f", "l"), ("l", "l")] {
+            let e = resolve(&s, &root, path).unwrap_err();
+            assert!(
+                matches!(&e, DirTreeError::Symlink { path } if path == at),
+                "{e:?}"
+            );
+        }
+        // A link root: nothing under it resolves either.
+        let root = s.put_node(&symlink(b"d")).unwrap();
+        for path in ["", "f"] {
+            let e = resolve(&s, &root, path).unwrap_err();
+            assert!(
+                matches!(&e, DirTreeError::Symlink { path } if path.is_empty()),
+                "{e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_proof_verifies_at_or_through_a_symlink() {
+        let mut s = MemoryStore::new();
+        let dir = node(&[("l", symlink(b"f")), ("f", file(b"x"))]);
+        let root = dir_root(&mut s, &dir);
+        let good = resolve(&s, &root, "f").unwrap();
+        good.verify(&root).unwrap();
+        // The same authentic nodes, claiming the link is the file.
+        let mut lie = good.clone();
+        lie.path = vec!["l".into()];
+        assert!(matches!(
+            lie.verify(&root),
+            Err(DirTreeError::ProofMismatch)
+        ));
+        lie.file = symlink(b"f");
+        assert!(matches!(
+            lie.verify(&root),
+            Err(DirTreeError::ProofMismatch)
+        ));
+        // A link root proves nothing.
+        let (root, bytes) = root_of(&mut s, &symlink(b"f"));
+        let p = Proof {
+            path: Vec::new(),
+            nodes: vec![bytes],
+            file: symlink(b"f"),
         };
         assert!(matches!(p.verify(&root), Err(DirTreeError::ProofMismatch)));
     }

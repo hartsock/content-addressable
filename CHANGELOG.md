@@ -17,6 +17,18 @@ name is `content_addressable` (underscore).
 
 ## [Unreleased]
 
+### Added
+
+- `dir_tree` file modes and symlinks ([#110]), git's model of a tree.
+  `Link::File` gains `exec`, left off the wire when false, so a plain file
+  keeps its bytes and every existing root keeps its id. New `Link::Symlink`
+  holds the target text as raw bytes, with no UTF-8 or path check. Links are
+  never followed: `snapshot` records the text and does not read through it, and
+  `resolve` stops at a link with `DirTreeError::Symlink`. **Breaking
+  (experimental, non-frozen):** `snapshot` no longer refuses a symlink;
+  `Link::File` has a fourth field; `DirTreeError::Symlink` now comes from
+  `resolve` and its `path` is a `String`.
+
 ## [0.1.3] — 2026-10-15 — MerkleNode frozen; directory trees
 
 `MerkleNode` joins the frozen `0.1.x` surface, and directory trees arrive as
@@ -210,6 +222,7 @@ license further ones. See `docs/STABILITY.md`.
 [#105]: https://github.com/hartsock/content-addressable/issues/105
 [#107]: https://github.com/hartsock/content-addressable/issues/107
 [#109]: https://github.com/hartsock/content-addressable/issues/109
+[#110]: https://github.com/hartsock/content-addressable/issues/110
 
 ## [0.1.1] — the identity/classification layer
 
