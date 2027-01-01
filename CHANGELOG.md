@@ -17,7 +17,22 @@ name is `content_addressable` (underscore).
 
 ## [Unreleased]
 
+## [0.1.5] — 2027-01-01 — First published build of 0.1.4
+
+The library is identical to 0.1.4, which was tagged but never reached crates.io
+or PyPI.
+
+### Fixed
+
+- The release workflow builds and tests the macOS wheel on `macos-15`
+  ([#128]). The retired `macos-14` runner stopped the 0.1.4 release before
+  anything was published.
+
+[#128]: https://github.com/hartsock/content-addressable/pull/128
+
 ## [0.1.4] — 2026-12-31 — Directory trees: file modes and symlinks
+
+Tagged, never published. Use 0.1.5.
 
 Directory trees can now hold what a git tree holds: an executable bit and
 symlinks. Nothing in the frozen `0.1.x` surface changes, and every existing
@@ -378,6 +393,7 @@ release outside `0.1.x`.
 - Non-integer floats are outside the canonical vector set (DAG-CBOR float rules
   are handled per-language, not in the shared cross-language gate).
 
+[0.1.5]: https://github.com/hartsock/content-addressable/releases/tag/v0.1.5
 [0.1.4]: https://github.com/hartsock/content-addressable/releases/tag/v0.1.4
 [0.1.3]: https://github.com/hartsock/content-addressable/releases/tag/v0.1.3
 [0.1.2]: https://github.com/hartsock/content-addressable/releases/tag/v0.1.2
